@@ -29,6 +29,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import com.tapedecksampler.app.MainActivity.Mode
+import com.tapedecksampler.app.MainActivity.UpdateState
 import java.util.Locale
 import java.util.Random
 import kotlin.math.abs
@@ -1724,6 +1725,8 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 			Mode.DEVICE_RECORD -> deviceRecording(c)
 			Mode.MIC_RECORD, Mode.RECORDING -> microphoneRecording(c)
 			Mode.SYSTEM -> menu(c, app.systemItems())
+			Mode.UPDATE_CHECK -> updateCheckScreen(c)
+			Mode.UPDATE_NOTES -> updateNotesScreen(c)
 			Mode.EXPORT -> menu(c, MainActivity.EXPORT_ITEMS)
 			Mode.EXPORT_LOOPS -> {
 				menu(c, app.exportLoopItems())
@@ -1787,6 +1790,69 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 		screenGlitch(c)
 		drawingScreen = false
 		c.restore()
+	}
+
+	private fun updateCheckScreen(c: Canvas) {
+		menu(c, app.updateItems(), left = UPDATE_MENU_LEFT, right = UPDATE_MENU_RIGHT)
+		val releases = app.updateReleases
+		val installed = "INSTALLED: V" + app.currentVersion()
+		when (app.updateState) {
+			UpdateState.CHECKING -> updateInfo(c, "CHECKING…", LCD, installed)
+			UpdateState.UP_TO_DATE -> updateInfo(c, "UP TO DATE", LCD, installed)
+			UpdateState.FAILED -> updateInfo(c, "CAN'T REACH GITHUB", ORANGE, app.updateError)
+			else -> updateInfo(c, "GITHUB: V" + releases.first().version, LCD, installed)
+		}
+	}
+
+	private fun updateInfo(c: Canvas, title: String, titleColor: Int, vararg details: String) {
+		val width = LCD_RIGHT - UPDATE_INFO_LEFT
+		var row = 0
+		for (line in wrapToWidth(title, width, monoBold)) text(c, line, UPDATE_INFO_LEFT, MENU_TOP + row++ * MENU_PITCH, UPDATE_INFO_TEXT, titleColor, monoBold)
+		for (detail in details) for (line in wrapToWidth(detail, width, mono)) {
+			if (row < MENU_ROWS) text(c, line, UPDATE_INFO_LEFT, MENU_TOP + row * MENU_PITCH, UPDATE_INFO_TEXT, LCD, mono)
+			row++
+		}
+	}
+
+	private fun wrapToWidth(value: String, width: Float, font: Typeface?): List<String> {
+		paint.typeface = font; paint.textSize = UPDATE_INFO_TEXT
+		val lines = ArrayList<String>()
+		var row = ""
+		for (word in value.split(" ")) {
+			val candidate = if (row.isEmpty()) word else "$row $word"
+			if (row.isNotEmpty() && paint.measureText(candidate) > width) { lines.add(row); row = word } else row = candidate
+		}
+		if (row.isNotEmpty()) lines.add(row)
+		return lines
+	}
+
+	fun updateNoteChars(): Int {
+		paint.typeface = mono; paint.textSize = MENU_TEXT
+		return ((LCD_RIGHT - LCD_LEFT) / paint.measureText("M")).toInt()
+	}
+
+	private fun updateNotesScreen(c: Canvas) {
+		val lines = app.updateNotes
+		val first = app.updateScroll
+		val last = min(lines.size, first + UPDATE_NOTE_ROWS)
+		val center = (LCD_LEFT + LCD_RIGHT) / 2
+		for (i in first until last) {
+			val y = MENU_TOP + (i - first) * MENU_PITCH
+			if (i == first && first > 0) { menuArrow(c, center, y + MENU_ROW_CENTER, true, LCD); continue }
+			if (i == last - 1 && last < lines.size) { menuArrow(c, center, y + MENU_ROW_CENTER, false, LCD); continue }
+			val line = lines[i]
+			text(c, line.text, LCD_LEFT, y, MENU_TEXT, LCD, if (line.heading) monoBold else mono)
+		}
+		when (app.updateState) {
+			UpdateState.DOWNLOADING -> {
+				text(c, "DOWNLOADING " + app.updateProgress + "%", LCD_LEFT, LCD_HINT_Y, LCD_TEXT, LCD, mono)
+				val barTop = LCD_HINT_Y - PROGRESS_BAR_HEIGHT
+				rect(c, PROGRESS_BAR_LEFT, barTop, LCD_RIGHT, LCD_HINT_Y, 0f, LCD_DIM)
+				rect(c, PROGRESS_BAR_LEFT, barTop, PROGRESS_BAR_LEFT + (LCD_RIGHT - PROGRESS_BAR_LEFT) * app.updateProgress / 100f, LCD_HINT_Y, 0f, LCD)
+			}
+			UpdateState.INSTALLING -> text(c, "CONFIRM THE INSTALL IN ANDROID", LCD_LEFT, LCD_HINT_Y, LCD_TEXT, LCD, mono)
+			else -> text(c, "CONFIRM: INSTALL  RETURN: BACK", LCD_LEFT, LCD_HINT_Y, LCD_TEXT, LCD, mono)
+		}
 	}
 
 	private fun mixerScreen(c: Canvas) {
@@ -1950,19 +2016,20 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 		text(c, MainActivity.seconds(track.start.toLong()) + " → " + MainActivity.seconds(track.end.toLong()) + " s", LCD_LEFT, LCD_HINT_Y, LCD_TITLE_TEXT, LCD, mono)
 	}
 
-	private fun menu(c: Canvas, items: Array<String>, accent: Int = LCD, groups: IntArray? = null, enabled: ((Int) -> Boolean)? = null, rows: Int = MENU_ROWS, fallbackIcon: MenuIcon? = null, parameters: IntArray? = null) {
+	private fun menu(c: Canvas, items: Array<String>, accent: Int = LCD, groups: IntArray? = null, enabled: ((Int) -> Boolean)? = null, rows: Int = MENU_ROWS, fallbackIcon: MenuIcon? = null, parameters: IntArray? = null, left: Float = MENU_LEFT, right: Float = MENU_RIGHT) {
 		val first = max(0, min(app.selection - rows / 2, items.size - rows))
 		val last = min(items.size, first + rows)
-		val iconX = MENU_RIGHT - MENU_ICON_CELL / 2
-		val textLeft = MENU_LEFT + MENU_TEXT_INSET
-		val textRoom = MENU_RIGHT - MENU_ICON_CELL - textLeft
-		if (last < items.size) menuArrow(c, MENU_CENTER, MENU_TOP + (last - 1 - first) * MENU_PITCH + MENU_ROW_CENTER + MENU_ARROW_DROP, false, accent)
+		val center = (left + right) / 2
+		val iconX = right - MENU_ICON_CELL / 2
+		val textLeft = left + MENU_TEXT_INSET
+		val textRoom = right - MENU_ICON_CELL - textLeft
+		if (last < items.size) menuArrow(c, center, MENU_TOP + (last - 1 - first) * MENU_PITCH + MENU_ROW_CENTER + MENU_ARROW_DROP, false, accent)
 		for (i in first until last) {
 			val y = MENU_TOP + (i - first) * MENU_PITCH
-			if (i == first && first > 0) { menuArrow(c, MENU_CENTER, y + MENU_ROW_CENTER, true, accent); continue }
+			if (i == first && first > 0) { menuArrow(c, center, y + MENU_ROW_CENTER, true, accent); continue }
 			val selected = i == app.selection
 			val rowAccent = if (enabled?.invoke(i) == false) MENU_DISABLED else accent
-			if (selected) rect(c, MENU_LEFT, y - MENU_HIGHLIGHT_ABOVE, MENU_RIGHT, y + MENU_HIGHLIGHT_BELOW, STACK_RADIUS, rowAccent)
+			if (selected) rect(c, left, y - MENU_HIGHLIGHT_ABOVE, right, y + MENU_HIGHLIGHT_BELOW, STACK_RADIUS, rowAccent)
 			val font = if (selected) monoBold else mono
 			paint.typeface = font; paint.textSize = MENU_TEXT
 			val label = TextUtils.ellipsize("  " + items[i], paint, textRoom, TextUtils.TruncateAt.END).toString()
@@ -3026,6 +3093,8 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 				ordering -> if (held) "DROP" else if (selectedMovable()) "MOVE" else "LOCKED"
 				pages -> if (app.pageClipboard != null) "PASTE" else if (app.moveSource >= 0) "CONFIRM" else "OPEN"
 				app.mode == Mode.MIXER && app.mixerEditing -> "CONFIRM"
+				app.mode == Mode.UPDATE_CHECK && app.hasUpdate() -> "UPDATE"
+				app.mode == Mode.UPDATE_NOTES -> "CONFIRM"
 				typing -> "DONE"
 				else -> "SELECT"
 			}
@@ -3821,6 +3890,11 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 		private const val FOOTER_GLYPH_RISE = 4f
 		private const val PULSE_MILLIS = 1800
 		private const val MENU_ROWS = 6
+		const val UPDATE_NOTE_ROWS = MENU_ROWS - 1
+		private const val UPDATE_MENU_LEFT = LCD_LEFT
+		private const val UPDATE_MENU_RIGHT = 226f
+		private const val UPDATE_INFO_LEFT = 238f
+		private const val UPDATE_INFO_TEXT = 12f
 		private const val MENU_DISABLED = 0xff70766d.toInt()
 		private const val MENU_TOP = 93f
 		private const val MENU_PITCH = 20
@@ -3866,7 +3940,7 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 			"New" to MenuIcon.ADD, "Open" to MenuIcon.OPEN, "Name" to MenuIcon.NAME, "Color" to MenuIcon.COLOR, "Export" to MenuIcon.EXPORT, "Delete" to MenuIcon.DELETE,
 			"Re-sync" to MenuIcon.SYNC, "Turn sync off" to MenuIcon.OFF,
 			"BPM" to MenuIcon.TEMPO, "Swing" to MenuIcon.SWING,
-			"Vibration intensity" to MenuIcon.VIBRATE, "Wheel sensitivity" to MenuIcon.WHEEL, "Effect volume" to MenuIcon.SPEAKER,
+			"Check for updates" to MenuIcon.IMPORT, "Check again" to MenuIcon.RESET, "Try again" to MenuIcon.RESET, "Network settings" to MenuIcon.GEAR, "Vibration intensity" to MenuIcon.VIBRATE, "Wheel sensitivity" to MenuIcon.WHEEL, "Effect volume" to MenuIcon.SPEAKER,
 			"Dark theme" to MenuIcon.MOON, "Left hand mode" to MenuIcon.MIRROR, "Use batteries" to MenuIcon.BATTERY,
 			"Trans flag" to MenuIcon.STAR, "Pride flag" to MenuIcon.STAR, "Swedish flag" to MenuIcon.STAR, "Lil' guy" to MenuIcon.STAR, "Case colors" to MenuIcon.STAR, "Sneaky guy" to MenuIcon.STAR,
 			"Order" to MenuIcon.ORDER, "Confirm" to MenuIcon.CHECK, "Mute" to MenuIcon.SPEAKER, "Unmute" to MenuIcon.SPEAKER,
@@ -3874,7 +3948,7 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 			"Preview" to MenuIcon.PLAY, "Resume preview" to MenuIcon.PLAY, "Pause preview" to MenuIcon.PAUSE,
 			"Text" to MenuIcon.NAME, "Voice" to MenuIcon.SPEECH
 		)
-		private val MENU_ICON_PREFIXES = listOf("Copy stack" to MenuIcon.STACK, "Copy" to MenuIcon.COPY, "Paste" to MenuIcon.PASTE, "Reset" to MenuIcon.RESET)
+		private val MENU_ICON_PREFIXES = listOf("Update to" to MenuIcon.IMPORT, "Copy stack" to MenuIcon.STACK, "Copy" to MenuIcon.COPY, "Paste" to MenuIcon.PASTE, "Reset" to MenuIcon.RESET)
 		private const val MENU_ROW_CENTER = -4.5f
 		private const val MENU_ARROW_HEIGHT = 5f
 		private const val MENU_POINTER_X = 5f
@@ -3896,6 +3970,8 @@ class InstrumentView(private val app: MainActivity) : View(app) {
 		const val PAD_HEIGHT = 52f
 		const val TRACK_Y = 277f
 		const val TOP_SHIFT = 11f
+		private const val PROGRESS_BAR_LEFT = 180f
+		private const val PROGRESS_BAR_HEIGHT = 7f
 		const val CLUSTER_SCALE = 0.95f
 		const val CLUSTER_PIVOT = 846f
 		const val PLAY_X = 348f

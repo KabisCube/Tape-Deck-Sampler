@@ -49,7 +49,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 class MainActivity : Activity(), AudioEngine.Listener {
-	enum class Mode { HOME, PAGES, MENU, ADD_SAMPLE, SPEECH, SPEECH_VOICE, SYNTH, TEXT, DEVICE_RECORD, EXPORT, SYSTEM, BACK, SYNC, SYNC_CLAP, VIBRATION, SENSITIVITY, EFFECT_VOLUME, IMPORT_START, IMPORT_END, PROJECTS, PROJECT_OPEN, PROJECT_COLOR, PROJECT_DELETE, EXPORT_LOOPS, EFFECTS, FX_ADD, FX_OPTIONS, FX_REORDER, FX_VALUE, START, END, MIC_RECORD, RECORDING, IMPORT_POSITION, TEMPO, BPM, SWING, MIXER }
+	enum class Mode { HOME, PAGES, MENU, ADD_SAMPLE, SPEECH, SPEECH_VOICE, SYNTH, TEXT, DEVICE_RECORD, EXPORT, SYSTEM, BACK, SYNC, SYNC_CLAP, VIBRATION, SENSITIVITY, EFFECT_VOLUME, IMPORT_START, IMPORT_END, PROJECTS, PROJECT_OPEN, PROJECT_COLOR, PROJECT_DELETE, EXPORT_LOOPS, EFFECTS, FX_ADD, FX_OPTIONS, FX_REORDER, FX_VALUE, START, END, MIC_RECORD, RECORDING, IMPORT_POSITION, TEMPO, BPM, SWING, MIXER, UPDATE_CHECK, UPDATE_NOTES }
+	enum class UpdateState { CHECKING, UP_TO_DATE, AVAILABLE, FAILED, DOWNLOADING, INSTALLING }
 
 	fun interface Work { @Throws(Exception::class) fun run() }
 
@@ -338,6 +339,16 @@ class MainActivity : Activity(), AudioEngine.Listener {
 	@JvmField var sessions = ArrayList<SessionStore.Entry>()
 	lateinit var session: SessionStore.Entry
 	private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+	private val updateWorker: ExecutorService = Executors.newSingleThreadExecutor()
+	private lateinit var updater: AppUpdater
+	@JvmField var updateState = UpdateState.CHECKING
+	@JvmField var updateReleases: List<AppUpdater.Release> = emptyList()
+	@JvmField var updateNotes: List<AppUpdater.NoteLine> = emptyList()
+	@JvmField var updateScroll = 0
+	@JvmField var updateProgress = 0
+	@JvmField var updateError = ""
+	@JvmField var updateNetworkBlocked = false
+	private var awaitingInstallPermission = false
 	private lateinit var sessionStore: SessionStore
 	private var preparedSession: LoadedSession? = null
 	private lateinit var settings: SharedPreferences
@@ -369,6 +380,8 @@ class MainActivity : Activity(), AudioEngine.Listener {
 		window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 		window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
 		settings = getSharedPreferences("tapedecksampler", MODE_PRIVATE)
+		updater = AppUpdater(this) { failure -> runOnUiThread { updateState = UpdateState.AVAILABLE; error(failure) } }
+		updater.startListening()
 		wheelSensitivity = settings.getInt("wheelSensitivity", DEFAULT_WHEEL).coerceIn(MIN_WHEEL, MAX_WHEEL)
 		darkTheme = settings.getBoolean("darkTheme", (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
 		leftHandMode = settings.getBoolean("leftHandMode", false)
@@ -454,6 +467,7 @@ class MainActivity : Activity(), AudioEngine.Listener {
 			preparePlayback()
 			unlockFlagsInPageOrder()
 			readySecrets = readyMask()
+			if (state?.getBoolean(STATE_UPDATE_CHECK) == true) checkForUpdates()
 		} catch (e: Exception) {
 			val error = TextView(this)
 			error.text = getString(R.string.app_name) + " could not open its sample tape.\n" + e.message
@@ -462,12 +476,21 @@ class MainActivity : Activity(), AudioEngine.Listener {
 		}
 	}
 
+	override fun onSaveInstanceState(outState: Bundle) {
+		super.onSaveInstanceState(outState)
+		outState.putBoolean(STATE_UPDATE_CHECK, mode == Mode.UPDATE_CHECK)
+	}
+
 	override fun onResume() {
 		super.onResume()
 		foreground = true
 		resumedAt = SystemClock.uptimeMillis()
 		applySystemTheme()
 		hideSystemBars()
+		if (awaitingInstallPermission) {
+			awaitingInstallPermission = false
+			if (mode == Mode.UPDATE_NOTES && packageManager.canRequestPackageInstalls()) installUpdate()
+		}
 		if (clapClock != null) {
 			clapClock = ClapClock(System.nanoTime() - (SystemClock.elapsedRealtimeNanos() - clapBootOrigin))
 			audio.setClapClock(clapClock)
@@ -631,6 +654,8 @@ class MainActivity : Activity(), AudioEngine.Listener {
 		cancelLive()
 		liveWorker.shutdownNow()
 		worker.shutdown()
+		if (::updater.isInitialized) updater.stopListening()
+		updateWorker.shutdownNow()
 		super.onDestroy()
 	}
 
@@ -961,7 +986,7 @@ class MainActivity : Activity(), AudioEngine.Listener {
 	private fun systemSecrets() = SYSTEM_BATTERIES + if (batteries.found) 1 else 0
 
 	fun systemItems(): Array<String> {
-		val items = arrayListOf("Vibration intensity", "Wheel sensitivity", "Effect volume", "Dark theme / " + onOff(darkTheme), "Left hand mode / " + onOff(leftHandMode))
+		val items = arrayListOf("Check for updates", "Vibration intensity", "Wheel sensitivity", "Effect volume", "Dark theme / " + onOff(darkTheme), "Left hand mode / " + onOff(leftHandMode))
 		if (batteries.found) items.add("Use batteries / " + onOff(batteries.useBatteries))
 		for (secret in 0 until SECRETS) if (secretVisible(secret)) items.add(SECRET_LABELS[secret] + " / " + onOff(secretOn[secret]))
 		return items.toTypedArray()
@@ -2070,6 +2095,8 @@ class MainActivity : Activity(), AudioEngine.Listener {
 				selection = next
 			}
 			Mode.SYSTEM -> selection = moveSelection(delta, systemItems().size)
+			Mode.UPDATE_CHECK -> if (updateItems().isNotEmpty()) selection = moveSelection(delta, updateItems().size)
+			Mode.UPDATE_NOTES -> updateScroll = (updateScroll + delta).coerceIn(0, max(0, updateNotes.size - InstrumentView.UPDATE_NOTE_ROWS))
 			Mode.EXPORT -> selection = moveSelection(delta, EXPORT_ITEMS.size)
 			Mode.EXPORT_LOOPS -> selection = moveSelection(delta, 2)
 			Mode.SYNC -> selection = moveSelection(delta, syncItems().size)
@@ -2317,6 +2344,13 @@ class MainActivity : Activity(), AudioEngine.Listener {
 			Mode.SPEECH_VOICE -> { speechVoice = selection; mode = Mode.SPEECH; selection = SPEECH_VOICE }
 			Mode.DEVICE_RECORD -> if (DeviceCaptureService.active()) DeviceCaptureService.stop(this) else requestDeviceRecording()
 			Mode.SYSTEM -> openSystem()
+			Mode.UPDATE_CHECK -> when (updateState) {
+				UpdateState.CHECKING -> {}
+				UpdateState.UP_TO_DATE -> checkForUpdates()
+				UpdateState.FAILED -> if (selection == UPDATE_NETWORK_SETTINGS) openAppSettings() else checkForUpdates()
+				else -> { mode = Mode.UPDATE_NOTES; updateScroll = 0 }
+			}
+			Mode.UPDATE_NOTES -> if (updateState == UpdateState.AVAILABLE || updateState == UpdateState.INSTALLING) installUpdate()
 			Mode.EXPORT -> openExport()
 			Mode.EXPORT_LOOPS -> openExportLoops()
 			Mode.BACK -> leaveBack()
@@ -2432,6 +2466,8 @@ class MainActivity : Activity(), AudioEngine.Listener {
 			Mode.EXPORT -> { mode = Mode.PROJECTS; selection = projectSelection(PROJECT_EXPORT) }
 			Mode.EXPORT_LOOPS -> { mode = Mode.EXPORT; selection = EXPORT_WAV }
 			Mode.SYSTEM -> { mode = Mode.MENU; selection = MENU_SYSTEM }
+			Mode.UPDATE_CHECK -> { mode = Mode.SYSTEM; selection = SYSTEM_UPDATES }
+			Mode.UPDATE_NOTES -> if (updateState != UpdateState.DOWNLOADING) { mode = Mode.UPDATE_CHECK; selection = 0 }
 			Mode.BACK -> leaveBack()
 			Mode.SYNC -> { mode = Mode.MENU; selection = MENU_SYNC }
 			Mode.SYNC_CLAP -> {
@@ -2681,6 +2717,7 @@ class MainActivity : Activity(), AudioEngine.Listener {
 
 	private fun openSystem() {
 		when (selection) {
+			SYSTEM_UPDATES -> checkForUpdates()
 			SYSTEM_VIBRATION -> { vibrationBefore = vibrationIntensity; mode = Mode.VIBRATION }
 			SYSTEM_WHEEL -> { wheelBefore = wheelSensitivity; mode = Mode.SENSITIVITY }
 			SYSTEM_EFFECT_VOLUME -> { effectVolumeBefore = deckSounds.volumePercent; mode = Mode.EFFECT_VOLUME }
@@ -2697,6 +2734,66 @@ class MainActivity : Activity(), AudioEngine.Listener {
 			else -> toggleFlag()
 		}
 	}
+
+	private fun checkForUpdates() {
+		mode = Mode.UPDATE_CHECK
+		updateState = UpdateState.CHECKING
+		selection = 0
+		updateWorker.execute {
+			try {
+				val releases = updater.newerReleases()
+				runOnUiThread {
+					updateReleases = releases
+					updateNotes = AppUpdater.noteLines(releases, instrument.updateNoteChars())
+					updateState = if (releases.isEmpty()) UpdateState.UP_TO_DATE else UpdateState.AVAILABLE
+					instrument.invalidate()
+				}
+			} catch (e: Exception) {
+				val blocked = e is java.net.UnknownHostException
+				runOnUiThread {
+					updateNetworkBlocked = blocked
+					updateError = if (blocked) "If you're online, allow network access in Android settings." else e.message ?: "No connection"
+					updateState = UpdateState.FAILED
+					if (mode == Mode.UPDATE_CHECK) selection = UPDATE_TRY_AGAIN
+					instrument.invalidate()
+				}
+			}
+		}
+	}
+
+	private fun installUpdate() {
+		val newest = updateReleases.firstOrNull() ?: return
+		if (!packageManager.canRequestPackageInstalls()) {
+			awaitingInstallPermission = true
+			startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+			return
+		}
+		updateState = UpdateState.DOWNLOADING
+		updateProgress = 0
+		updateWorker.execute {
+			try {
+				updater.install(newest) { percent -> runOnUiThread { updateProgress = percent; instrument.invalidate() } }
+				runOnUiThread { updateState = UpdateState.INSTALLING; instrument.invalidate() }
+			} catch (e: Exception) {
+				runOnUiThread { updateState = UpdateState.AVAILABLE; error("Download failed: " + (e.message ?: "no connection")) }
+			}
+		}
+	}
+
+	fun currentVersion() = updater.currentVersion()
+
+	fun updateItems(): Array<String> = when (updateState) {
+		UpdateState.CHECKING -> arrayOf()
+		UpdateState.UP_TO_DATE -> arrayOf("Check again")
+		UpdateState.FAILED -> if (updateNetworkBlocked) arrayOf("Try again", "Network settings") else arrayOf("Try again")
+		else -> arrayOf("Update to v" + updateReleases.first().version)
+	}
+
+	fun openAppSettings() {
+		startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+	}
+
+	fun hasUpdate() = updateState == UpdateState.AVAILABLE || updateState == UpdateState.DOWNLOADING || updateState == UpdateState.INSTALLING
 
 	fun exportLoopItems() = arrayOf("One loop", "All pads / " + sequencer.passesForAllPads() + " loops")
 
@@ -2745,6 +2842,8 @@ class MainActivity : Activity(), AudioEngine.Listener {
 		Mode.SPEECH_VOICE -> "SPEECH / VOICE"
 		Mode.DEVICE_RECORD -> "RECORD / DEVICE"
 		Mode.SYSTEM -> "SETTINGS"
+		Mode.UPDATE_CHECK -> "SETTINGS / UPDATES"
+		Mode.UPDATE_NOTES -> "SETTINGS / UPDATES / WHAT'S NEW"
 		Mode.EXPORT -> "PROJECTS / EXPORT"
 		Mode.EXPORT_LOOPS -> "PROJECTS / EXPORT / WAV"
 		Mode.BACK -> "BACK"
@@ -3207,12 +3306,16 @@ class MainActivity : Activity(), AudioEngine.Listener {
 		const val LOOPS_ALL = 1
 		const val TEMPO_BPM = 0
 		const val TEMPO_SWING = 1
-		const val SYSTEM_VIBRATION = 0
-		const val SYSTEM_WHEEL = 1
-		const val SYSTEM_EFFECT_VOLUME = 2
-		const val SYSTEM_THEME = 3
-		const val SYSTEM_LEFT_HAND = 4
-		const val SYSTEM_BATTERIES = 5
+		const val SYSTEM_UPDATES = 0
+		const val UPDATE_TRY_AGAIN = 0
+		const val UPDATE_NETWORK_SETTINGS = 1
+		private const val STATE_UPDATE_CHECK = "updateCheck"
+		const val SYSTEM_VIBRATION = 1
+		const val SYSTEM_WHEEL = 2
+		const val SYSTEM_EFFECT_VOLUME = 3
+		const val SYSTEM_THEME = 4
+		const val SYSTEM_LEFT_HAND = 5
+		const val SYSTEM_BATTERIES = 6
 		private const val BATTERY_TICK_MS = 1000L
 		private const val BATTERY_SAVE_MS = 30_000L
 		private const val CHIME_MS = 760
